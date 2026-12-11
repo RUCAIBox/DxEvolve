@@ -42,6 +42,7 @@ class InvalidActionError(Exception):
 
 class DiagnosisWorkflowParser(AgentOutputParser):
     lab_test_mapping_df: pd.DataFrame
+    consolidated_labs: bool = False
     custom_parsings: int = 0
     action: str = ""
     action_input: Union[List[str], Dict] = None
@@ -78,7 +79,9 @@ class DiagnosisWorkflowParser(AgentOutputParser):
             self.interpret_action()
 
             # Check for action input if necessary
-            if self.action in ["Imaging", "Laboratory Tests", "Diagnostic Criteria", "PubMed Search", "Experience Search", "Guideline Search"]:
+            if self.action == "Laboratory Tests" and self.consolidated_labs:
+                self.action_input = []
+            elif self.action in ["Imaging", "Laboratory Tests", "Diagnostic Criteria", "PubMed Search", "Experience Search", "Guideline Search"]:
                 self.parse_action_input()
         except InvalidActionError as e:
             return [e.invalid_agent_action]

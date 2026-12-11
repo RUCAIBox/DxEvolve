@@ -42,11 +42,17 @@ from tools.Guides import (
 )
 from tools.utils import action_input_pretty_printer
 from utils.nlp import calculate_num_tokens, truncate_text
-from tools.retrieve import ExperienceStore, ExperienceSearchTool
+from tools.retrieve import EMPTY_EXPERIENCE, ExperienceStore, ExperienceSearchTool
+from study import CDM_TEMPLATE, REACT_TEMPLATE, TOOL_INSTRUCTIONS
 import json
 
 # model_stop_words = ["\nObservation:", "\nObservations:"]
 STOP_WORDS = ["Observation:", "Observations:", "observation:", "observations:", "\nObservation:", "\nObservations:"]
+
+
+class WorkflowFileCallback(FileCallbackHandler):
+    def on_chain_start(self, serialized, inputs, **kwargs):
+        super().on_chain_start(serialized or {"name": kwargs.get("name") or "workflow"}, inputs, **kwargs)
 
 
 
@@ -132,7 +138,7 @@ class CustomZeroShotAgent(ZeroShotAgent):
         """Return summarized observation to be stored into intermediate_steps."""
         if "not available" in observation.lower() and len(observation.split(" ")) < 100:
             return observation
-        if "This is the first case. No experience found" in observation:
+        if "This is the first case. No experience found" in observation or observation == EMPTY_EXPERIENCE:
             return observation
         action_name = getattr(action, "tool", "")
         action_input = ""
@@ -261,6 +267,7 @@ class CustomZeroShotAgent(ZeroShotAgent):
         self,
         info: Dict[str, Any],
         max_obs_len: int = 30000,
+        include_auxiliary_signal: bool = True,
     ) -> str:
         """
         Use SUMMARIZE_CASE_TEMPLATE to generate a concise experience summary via LLM.
@@ -277,7 +284,7 @@ class CustomZeroShotAgent(ZeroShotAgent):
         output_text = info.get("output", "")
         ground_truth = info.get("ground_truth", "")
         is_correct = info.get("correct", False)
-        message = info.get("message", "")
+        message = (info.get("message") or "") if include_auxiliary_signal else ""
         clinician = info.get("clinician", "")
         doctor=info.get("doctor", "")
 
@@ -299,9 +306,16 @@ class CustomZeroShotAgent(ZeroShotAgent):
             step_lines.append(f"[{i}] {tool}: {action_input} → {obs}")
         steps_str = "\n".join(step_lines)
 
+        template = SUMMARIZE_CASE_TEMPLATE
+        if not include_auxiliary_signal:
+            template = template.replace("Rule based feedback on process:\n{message}\n", "")
+            template = template.replace("aligned with ground truth and rule based feedback", "aligned with ground truth")
+            template = "\n".join(line for line in template.splitlines()
+                                 if "rule based feedback" not in line.lower()
+                                 and "ideal diagnostic process implied by that feedback" not in line)
         prompt_experience = PromptTemplate(
-            template=SUMMARIZE_CASE_TEMPLATE,
-            input_variables=["input", "intermediate_steps", "output", "ground_truth", "correctness", "message", "clinician"],
+            template=template,
+            input_variables=["input", "intermediate_steps", "output", "ground_truth", "correctness", "clinician"],
             partial_variables={
                 "system_tag_start": self.tags["system_tag_start"],
                 "system_tag_end": self.tags["system_tag_end"],
@@ -311,16 +325,17 @@ class CustomZeroShotAgent(ZeroShotAgent):
         # 3) Create chain and predict
         chain = LLMChain(llm=self.llm_chain.llm, prompt=prompt_experience)
         correctness = "✅ Correct" if is_correct else "❌ Incorrect"
-        summary = chain.predict(
+        context = dict(
             input=input_text,
             intermediate_steps=steps_str,
             output=output_text,
             ground_truth=ground_truth,
             correctness=correctness,
-            message=message,
             clinician=clinician,
-            stop=[],
-        ).strip()
+        )
+        if include_auxiliary_signal:
+            context["message"] = message
+        summary = chain.predict(**context, stop=[]).strip()
 
         if getattr(self, "experience_store", None) is not None:
             metadata = {
@@ -332,6 +347,9 @@ class CustomZeroShotAgent(ZeroShotAgent):
                 "feedback": message,
                 "created_at": datetime.utcnow().isoformat(timespec="seconds") + "Z",
             }
+            if "source_id" in info:
+                metadata["source_id"] = info["source_id"]
+                metadata["exp_seq"] = info["idx"]
             self.experience_store.add_experience(metadata=metadata)
 
         return self.experience_store
@@ -431,10 +449,48 @@ class CustomZeroShotAgent(ZeroShotAgent):
 
 
 def create_prompt(
-    tags, tool_names, add_tool_descr, tool_use_examples, **kwargs
+    tags, tool_names, add_tool_descr, tool_use_examples,
+    workflow=None, action_protocol="strict", external_language=None, workflow_prompt=None,
 ) -> PromptTemplate:
     template = CHAT_TEMPLATE
-    # template = CHAT_TEMPLATE_guideOnly_loop         
+    if workflow in {"cdm", "react"}:
+        template = CDM_TEMPLATE if workflow == "cdm" else REACT_TEMPLATE
+        instructions = TOOL_INSTRUCTIONS.format(tools=", ".join(tool_names))
+        if "Experience Search" in tool_names:
+            instructions += " For Experience Search, describe the current presentation and observed evidence in Action Input."
+        template = template.replace("{tool_instructions}", instructions)
+    elif workflow == "dcr":
+        actions_line = "Action: [One of: "
+        lines = []
+        unavailable = {name for name in ("Experience Search", "Guideline Search", "PubMed Search")
+                       if name not in tool_names}
+        strict_experience = True
+        for line in template.splitlines():
+            if line.startswith(actions_line):
+                line = actions_line + ", ".join(tool_names) + "]"
+            if action_protocol == "relaxed" and line.startswith(("3. Before", "4. You MUST", "5. You MUST")):
+                continue
+            if line.startswith("4. You MUST") and "Experience Search" in unavailable:
+                strict_experience = False
+            if line.startswith("5. You MUST"):
+                strict_experience = True
+            if not strict_experience:
+                continue
+            if any(name in line for name in unavailable):
+                continue
+            lines.append(line)
+        template = "\n".join(lines)
+    if workflow_prompt is not None:
+        if "{input}" not in workflow_prompt or "{agent_scratchpad}" not in workflow_prompt:
+            raise ValueError("Workflow prompt must include {input} and {agent_scratchpad}.")
+        template = workflow_prompt
+    if external_language:
+        requirement = ("Use English for action names, imaging regions and modalities, search queries, and the final "
+                       "diagnosis. A Laboratory Tests action returns the consolidated lab results.")
+        if "{system_tag_end}" in template:
+            template = template.replace("{system_tag_end}", "\n" + requirement + "\n{system_tag_end}", 1)
+        else:
+            template = requirement + "\n" + template
     template = PromptTemplate(
         template=template,
         input_variables=["input", "agent_scratchpad"],
@@ -477,9 +533,17 @@ def build_agent_executor_ZeroShot(
     summarize_observation: bool = False,
     encourage_guideline: bool = False,
     use_full_info: bool = False,
+    workflow: Optional[str] = None,
+    workflow_prompt: Optional[str] = None,
+    action_protocol: str = "strict",
+    external_language: Optional[str] = None,
+    laboratory_mapping=None,
+    verbose: bool = True,
 ):
-    with open(lab_test_mapping_path, "rb") as f:
-        lab_test_mapping_df = pickle.load(f)
+    lab_test_mapping_df = laboratory_mapping
+    if lab_test_mapping_df is None:
+        with open(lab_test_mapping_path, "rb") as f:
+            lab_test_mapping_df = pickle.load(f)
 
     # Define which tools the agent can use to answer user queries
     tools = [
@@ -526,18 +590,21 @@ def build_agent_executor_ZeroShot(
         tool_use_examples = TOOL_USE_EXAMPLES.format(
             add_tool_use_examples=add_tool_use_examples
         )
-    prompt = create_prompt(tags, tool_names, add_tool_descr, tool_use_examples)
+    prompt = create_prompt(tags, tool_names, add_tool_descr, tool_use_examples,
+                           workflow=workflow, action_protocol=action_protocol,
+                           external_language=external_language, workflow_prompt=workflow_prompt)
 
     # Create output parser
-    output_parser = DiagnosisWorkflowParser(lab_test_mapping_df=lab_test_mapping_df)
+    output_parser = DiagnosisWorkflowParser(lab_test_mapping_df=lab_test_mapping_df,
+                                            consolidated_labs=bool(external_language))
 
     # Initialize logging callback if file provided
     handler = None
     if logfile:
-        handler = [FileCallbackHandler(logfile)]
+        handler = [WorkflowFileCallback(logfile)]
 
     # LLM chain consisting of the LLM and a prompt
-    llm_chain = LLMChain(llm=llm, prompt=prompt, callbacks=handler)
+    llm_chain = LLMChain(llm=llm, prompt=prompt)
 
     tool_obs_prompt = PromptTemplate(
         template=AFTER_TOOL_TEMPLATE,
@@ -557,7 +624,7 @@ def build_agent_executor_ZeroShot(
         output_parser=output_parser,
         stop=list(set(STOP_WORDS + model_stop_words)),
         allowed_tools=tool_names,
-        verbose=True,
+        verbose=verbose,
         return_intermediate_steps=True,
         max_context_length=max_context_length,
         tags=tags,
@@ -572,7 +639,7 @@ def build_agent_executor_ZeroShot(
     agent_executor = AgentExecutor.from_agent_and_tools(
         agent=agent,
         tools=tools,
-        verbose=True,
+        verbose=verbose,
         max_iterations=20,
         return_intermediate_steps=True,
         callbacks=handler,

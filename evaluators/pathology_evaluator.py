@@ -13,6 +13,9 @@ from models.utils import calculate_log_prob_confidence
 
 from typing import Dict, List, Any
 from collections import defaultdict
+from contextlib import contextmanager
+from contextvars import ContextVar
+from functools import lru_cache
 import pandas as pd
 import ast
 import pickle
@@ -82,14 +85,30 @@ def build_smart_label_key_to_itemids_map(
 
     return {k: _dedup_preserve_order(v) for k, v in tmp.items()}
 
-lab_test_mapping_path = "../MIMIC-Clinical-Decision-Making-Dataset/lab_test_mapping.pkl"
-with open(lab_test_mapping_path, "rb") as f:
-    lab_test_mapping_df = pickle.load(f)
-label2ids = build_smart_label_key_to_itemids_map(lab_test_mapping_df)
-ids2labels = {}
-for k, vs in label2ids.items():
-    for v in vs:
-        ids2labels.setdefault(int(v), []).append(k)
+def _labels_by_itemid(mapping):
+    labels = defaultdict(list)
+    for label, ids in build_smart_label_key_to_itemids_map(mapping).items():
+        for item_id in ids:
+            labels[item_id].append(label)
+    return labels
+
+
+_lab_labels = ContextVar("lab_labels", default=None)
+
+
+@lru_cache(maxsize=1)
+def _default_lab_labels():
+    with open("../MIMIC-Clinical-Decision-Making-Dataset/lab_test_mapping.pkl", "rb") as file:
+        return _labels_by_itemid(pickle.load(file))
+
+
+@contextmanager
+def use_lab_mapping(mapping):
+    token = _lab_labels.set(_labels_by_itemid(mapping))
+    try:
+        yield
+    finally:
+        _lab_labels.reset(token)
 
 def best_effort_cover_fast(
     subB: List[Any] = [],
@@ -118,6 +137,10 @@ def best_effort_cover_fast(
 
     if not target:
         return [], []
+
+    ids2labels = _lab_labels.get()
+    if ids2labels is None:
+        ids2labels = _default_lab_labels()
 
     # 2) build label -> set(coverable ids) only for this target
     label_cover: Dict[str, set] = defaultdict(set)

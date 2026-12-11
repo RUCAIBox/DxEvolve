@@ -5,26 +5,19 @@ import random
 from datetime import datetime
 import time
 from typing import List, Dict, Any, Union, Optional, Tuple
-from tqdm import tqdm
 from collections import defaultdict
-from langchain_community.embeddings import HuggingFaceEmbeddings
 import json
 import pickle
 import traceback
-from tools.retrieve import ExperienceStore
 
-import numpy as np
-import torch
-from loguru import logger
-import langchain
 import argparse
-import yaml
 
 from dataset.utils import load_hadm_from_file
-from utils.logging import append_to_pickle_file
-from evaluate_cdm import get_feedback
-from models.models import CustomLLM
-from agents.agent import build_agent_executor_ZeroShot
+from utils.logging import append_to_pickle_file, read_from_pickle_file
+from study import (
+    CONDITIONS, external_feedback, full_evidence, load_external, prepare_experience,
+    run_full_information, split_by_manifest,
+)
 
 MODEL_CFG_DIR = "./configs/model"
 _RUN_TS_RE = re.compile(r"\d{2}-\d{2}-\d{4}_\d{2}:\d{2}:\d{2}$")
@@ -70,6 +63,8 @@ def _list_model_cfg_options(cfg_dir: str) -> list[str]:
 
 
 def load_model_cfg(model_key: str, cfg_dir: str = MODEL_CFG_DIR) -> dict:
+    import yaml
+
     path = os.path.join(cfg_dir, f"{model_key}.yaml")
     if not os.path.isfile(path):
         opts = _list_model_cfg_options(cfg_dir)
@@ -249,10 +244,18 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--ai_tag_end", type=str, default="")
 
     p.add_argument("--exp_seq_range", type=str, default=None,
-                help="Keep only experiences with exp_seq in [a:b] when loading exp store in resume mode. Example: 0:100, :200, 50:")
+                help="Keep accrual sequence numbers in [start, end) in the frozen index. Example: 0:100.")
 
     p.add_argument("--test_lang", type=str, default=None,
-                help="Select en/zh")
+                choices=("en", "zh"), help="Record representation in --external_cohort.")
+    p.add_argument("--condition", choices=CONDITIONS, help="Article experimental condition.")
+    p.add_argument("--split_manifest", help="JSON with ordered accrual and evaluation encounter IDs.")
+    p.add_argument("--experience_index", help="Frozen FAISS directory from a completed accrual run.")
+    p.add_argument("--mention_rules", help="JSON list of verified mentions and optional replacements.")
+    p.add_argument("--source_results", help="Native run results pickle for the no-auxiliary-signal condition.")
+    p.add_argument("--external_cohort", help="Directory containing a harmonized encounters.json.")
+    p.add_argument("--action_protocol", choices=("strict", "relaxed"), default="strict")
+    p.add_argument("--workflow_prompt", help="Use a study prompt file with {input}, {agent_scratchpad} and optional chat tag fields.")
     p1 = p.add_argument("--gg", type=str2bool, default=False)
 
     return p
@@ -275,14 +278,7 @@ def load_processed_ids(results_pkl_path: str) -> set:
     return done
 
 
-def run(args):
-    if not args.self_consistency:
-        torch.backends.cudnn.deterministic = True
-        torch.backends.cudnn.benchmark = True
-        torch.manual_seed(args.seed)
-        random.seed(args.seed)
-        np.random.seed(args.seed)
-
+def load_mimic(args):
     hadm_info_clean = {}
     hadm_info_clean_eval = {}
 
@@ -301,9 +297,63 @@ def run(args):
         )
         hadm_info_clean_eval = hadm_info_clean_eval | dic_temp
 
-    items = list(hadm_info_clean.items())
-    random.seed(args.data_seed)
-    random.shuffle(items)
+    return hadm_info_clean, hadm_info_clean_eval
+
+
+def configure_condition(args, parser):
+    condition = CONDITIONS.get(args.condition)
+    if args.workflow_prompt and (not condition or condition.workflow == "fi" or args.action_protocol == "relaxed"):
+        parser.error("--workflow_prompt requires a sequential condition and the strict action protocol.")
+    if args.action_protocol == "relaxed" and args.condition not in {"dxevolve", "no-dcp"}:
+        parser.error("The relaxed-action comparison uses dxevolve or no-dcp.")
+    if args.experience_index and not condition and not args.use_exp:
+        parser.error("--experience_index requires Experience Search.")
+    if condition is not None:
+        if args.test_num == -100 and not args.external_cohort and not args.split_manifest:
+            args.test_num = 400
+        args.use_exp = condition.experience != "none"
+        args.use_pubmed = args.use_guidelines = condition.literature
+        if args.provide_diagnostic_criteria or args.first_patient:
+            parser.error("Article conditions require the fixed tool set and complete encounter split.")
+        needs_index = args.condition in {
+            "fi-dcp", "cdm-dcp", "dcp-only", "raw-case", "label-only", "mention-masking",
+            "category-discordant", "test-ordering-only", "diagnostic-decision-only",
+        }
+        if needs_index and not args.experience_index:
+            parser.error(f"{args.condition} requires --experience_index.")
+        if args.experience_index and condition.experience in {"none", "empty", "no-auxiliary-signal"}:
+            parser.error(f"{args.condition} does not use --experience_index.")
+        if bool(args.mention_rules) != (args.condition in {"mention-masking", "category-discordant"}):
+            parser.error("--mention_rules is required for mention-masking and category-discordant.")
+        if bool(args.source_results) != (args.condition == "no-auxiliary-signal"):
+            parser.error("--source_results is required for no-auxiliary-signal.")
+        if args.condition == "dxevolve" and args.action_protocol == "relaxed" and not args.experience_index:
+            parser.error("Relaxed DxEvolve requires --experience_index from strict accrual.")
+    if args.exp_seq_range and not args.experience_index:
+        parser.error("--exp_seq_range requires --experience_index.")
+    if args.exp_seq_range:
+        try:
+            parse_int_range(args.exp_seq_range)
+        except ValueError as error:
+            parser.error(str(error))
+    if bool(args.test_lang) != bool(args.external_cohort):
+        parser.error("Use --test_lang and --external_cohort together.")
+    if args.external_cohort:
+        if args.condition not in {"cdm", "no-dcp", "dxevolve"}:
+            parser.error("External evaluation uses cdm, no-dcp or dxevolve.")
+        if args.condition == "dxevolve" and not args.experience_index:
+            parser.error("External DxEvolve requires a frozen MIMIC --experience_index.")
+        if args.split_manifest:
+            parser.error("External encounter IDs come from the cohort file.")
+    return condition
+
+
+def split_mimic(args, records):
+    if args.split_manifest:
+        return split_by_manifest(records, args.split_manifest)
+
+    items = list(records.items())
+    random.Random(args.data_seed).shuffle(items)
 
     if args.last_patho and (args.last_patho in args.pathologies):
         items = sorted(items, key=lambda item: item[1]["pathology"] == args.last_patho)
@@ -322,7 +372,38 @@ def run(args):
         if args.test_num:
             non_last_patho_count -= args.test_num
 
-    hadm_info_clean = dict(items)
+    if args.condition and not 0 <= non_last_patho_count < len(items):
+        raise ValueError("Article conditions require a nonempty held-out split. Set --test_num or --split_manifest.")
+    return items, non_last_patho_count
+
+
+def run(args, condition=None):
+    from langchain_community.embeddings import HuggingFaceEmbeddings
+    from loguru import logger
+    import numpy as np
+    import torch
+
+    from evaluators.pathology_evaluator import use_lab_mapping
+    from models.models import CustomLLM
+    from tools.retrieve import EMPTY_EXPERIENCE, ExperienceStore
+
+    if not args.self_consistency:
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = True
+        torch.manual_seed(args.seed)
+        random.seed(args.seed)
+        np.random.seed(args.seed)
+
+    if args.external_cohort:
+        items, references = load_external(args.external_cohort, args.test_lang, args.pathologies)
+        non_last_patho_count = 0
+    else:
+        records, references = load_mimic(args)
+        items, non_last_patho_count = split_mimic(args, records)
+
+    experience = condition.experience if condition else ("native" if args.use_exp else "none")
+    with open(args.lab_test_mapping_path, "rb") as file:
+        laboratory_mapping = pickle.load(file)
 
     tags = {
         "system_tag_start": args.system_tag_start,
@@ -336,7 +417,7 @@ def run(args):
     embeddings = HuggingFaceEmbeddings(
         model_name=args.embedding_model_name,
         encode_kwargs={"normalize_embeddings": True},
-    )
+    ) if args.use_guidelines or args.experience_index or experience not in {"none", "empty"} else None
 
     llm = CustomLLM(
         model_name=args.model_name,
@@ -352,15 +433,14 @@ def run(args):
     )
     llm.load_model(args.base_models)
 
-    date_time = datetime.fromtimestamp(time.time())
-    str_date = date_time.strftime("%d-%m-%Y_%H:%M:%S")
+    str_date = datetime.now().strftime("%d-%m-%Y_%H:%M:%S.%f")
     safe_model_name = str(args.model).replace("/", "_")
 
-    done_ids = set()
-    str_date = datetime.fromtimestamp(time.time()).strftime("%d-%m-%Y_%H:%M:%S")
-    run_name = f"full_{args.agent}_{safe_model_name}_{str_date}"
+    run_name = f"full_{args.condition or args.agent}_{safe_model_name}_{str_date}"
 
-    if args.last_patho:
+    if args.condition:
+        run_name = f"EVAL={len(items) - non_last_patho_count}_{run_name}"
+    elif args.last_patho:
         run_name = f"LASTPATHO={args.last_patho}_" + run_name
     elif args.test_num:
         run_name = f"TESTNUM={args.test_num}_" + run_name
@@ -376,17 +456,75 @@ def run(args):
     experience_index_path = os.path.join(run_dir, "experience_faiss")
 
     os.makedirs(run_dir, exist_ok=True)
-    if args.use_exp:
-        os.makedirs(experience_index_path, exist_ok=True)
 
     results_log_path = join(run_dir, f"{run_name}_results.pkl")
     log_path = join(run_dir, f"{run_name}.log")
     exp_store = None
-    logger.add(log_path, enqueue=True, backtrace=True, diagnose=True)
-    run_data = hadm_info_clean
+    if args.experience_index:
+        exp_store = ExperienceStore(embeddings=embeddings, persist_path=args.experience_index)
+        if exp_store.vs is None:
+            raise ValueError(f"Could not load the frozen FAISS index at {args.experience_index}.")
+        if not args.external_cohort:
+            evaluation_ids = {str(key) for key, _ in items[non_last_patho_count:]}
+            if any(str(doc.metadata.get("source_id")) in evaluation_ids for doc in exp_store.documents()):
+                raise ValueError("The frozen index contains held-out encounters from this split.")
+        if args.exp_seq_range:
+            first, stop = parse_int_range(args.exp_seq_range)
+            exp_store = exp_store.filter_by_exp_seq(first, stop)
+            if first == 0 and stop is not None:
+                sequences = sorted(int(doc.metadata["exp_seq"]) for doc in exp_store.documents())
+                if sequences != list(range(stop)):
+                    raise ValueError(f"Expected {stop} source encounters in the requested accrual prefix.")
+        source_records = {}
+        if experience in {"raw-case", "label-only"}:
+            source_records = {str(key): (patient, references[key]) for key, patient in items[:non_last_patho_count]}
+        exp_store = prepare_experience(exp_store, experience, source_records, laboratory_mapping, args.mention_rules)
+    elif experience == "empty":
+        exp_store = ExperienceStore(embeddings=embeddings)
+    elif args.use_exp:
+        exp_store = ExperienceStore(embeddings=embeddings)
+        exp_store.persist_path = experience_index_path
+    if exp_store is not None and (experience == "empty" or args.exp_seq_range and exp_store.vs is None):
+        exp_store.empty_response = EMPTY_EXPERIENCE
 
+    source_results = {}
+    if args.source_results:
+        if not non_last_patho_count:
+            raise ValueError("The no-auxiliary-signal condition requires accrual encounters.")
+        for entry in read_from_pickle_file(args.source_results):
+            source_results.update(entry)
+        for idx, (encounter_id, _) in enumerate(items[:non_last_patho_count]):
+            previous = source_results.get(encounter_id)
+            if not previous or previous.get("idx") != idx or previous.get("split") != "accrual":
+                raise ValueError("--source_results must have the same ordered accrual encounters as the current split.")
+
+    log_handler = logger.add(log_path, backtrace=True, diagnose=False)
+    start = 0
+    if args.experience_index or (condition and experience in {"none", "empty"}):
+        start = non_last_patho_count
+    try:
+        with use_lab_mapping(laboratory_mapping):
+            run_encounters(args, condition, items, start, non_last_patho_count, references,
+                           llm, tags, embeddings, exp_store, laboratory_mapping, source_results,
+                           results_log_path, log_path)
+        if exp_store is not None and not args.experience_index:
+            exp_store.save()
+    finally:
+        logger.remove(log_handler)
+
+
+def run_encounters(args, condition, items, start, boundary, references, llm, tags,
+                   embeddings, exp_store, laboratory_mapping, source_results, results_log_path, log_path):
+    from pathlib import Path
+    from loguru import logger
+    from tqdm import tqdm
+    from agents.agent import build_agent_executor_ZeroShot
+    from evaluate_cdm import get_feedback
+    from tools.retrieve import ExperienceSearchTool
+
+    workflow_prompt = Path(args.workflow_prompt).read_text(encoding="utf-8") if args.workflow_prompt else None
     first_patient_seen = False
-    for idx, _id in tqdm(enumerate(list(run_data.keys())), total=len(list(run_data.items()))):
+    for idx, (_id, patient) in enumerate(tqdm(items[start:]), start=start):
         if args.first_patient and not first_patient_seen:
             if _id == args.first_patient:
                 first_patient_seen = True
@@ -395,66 +533,76 @@ def run(args):
 
         logger.info(f"Processing patient: {_id}")
 
-        agent_executor = build_agent_executor_ZeroShot(
-            patient=hadm_info_clean[_id],
-            llm=llm,
-            lab_test_mapping_path=args.lab_test_mapping_path,
-            logfile=log_path,
-            max_context_length=args.max_context_length,
-            tags=tags,
-            include_ref_range=args.include_ref_range,
-            bin_lab_results=args.bin_lab_results,
-            include_tool_use_examples=args.include_tool_use_examples,
-            provide_diagnostic_criteria=args.provide_diagnostic_criteria,
-            experience_index_path=experience_index_path,
-            summarize=args.summarize,
-            model_stop_words=args.stop_words,
-            pubmed_api_key=args.pubmed_api_key,
-            embeddings=embeddings,
-            use_guidelines=args.use_guidelines,
-            use_pubmed=args.use_pubmed,
-            use_experience_search=args.use_exp,
-            exp_store=exp_store,
-            init_store=None,
-            summarize_observation=args.second_thought,
-            encourage_guideline=args.gg,
-            use_full_info=args.use_full_info,
-        )
+        is_accrual = idx < boundary
+        if condition and condition.workflow == "fi":
+            evidence = full_evidence(patient, laboratory_mapping)
+            search = ExperienceSearchTool(experience_store=exp_store) if args.use_exp else None
+            result = run_full_information(llm, tags, evidence, search)
+        else:
+            agent_executor = build_agent_executor_ZeroShot(
+                patient=patient,
+                llm=llm,
+                lab_test_mapping_path=args.lab_test_mapping_path,
+                logfile=log_path,
+                max_context_length=args.max_context_length,
+                tags=tags,
+                include_ref_range=args.include_ref_range,
+                bin_lab_results=args.bin_lab_results,
+                include_tool_use_examples=args.include_tool_use_examples,
+                provide_diagnostic_criteria=args.provide_diagnostic_criteria,
+                summarize=args.summarize,
+                model_stop_words=args.stop_words or [],
+                pubmed_api_key=args.pubmed_api_key,
+                embeddings=embeddings,
+                use_guidelines=args.use_guidelines,
+                use_pubmed=args.use_pubmed,
+                use_experience_search=args.use_exp,
+                exp_store=exp_store,
+                summarize_observation=args.second_thought,
+                encourage_guideline=args.gg,
+                use_full_info=args.use_full_info,
+                workflow=condition.workflow if condition else None,
+                workflow_prompt=workflow_prompt,
+                action_protocol=args.action_protocol,
+                external_language=args.test_lang,
+                laboratory_mapping=laboratory_mapping,
+                verbose=condition is None,
+            )
+            try:
+                if is_accrual and source_results:
+                    result = dict(source_results[_id])
+                    result.pop("experience_retrieval_records", None)
+                else:
+                    result = agent_executor.invoke({"input": patient["Patient History"].strip()})
+            finally:
+                for callback in agent_executor.callbacks or []:
+                    callback.file.close()
 
-        result = agent_executor({"input": hadm_info_clean[_id]["Patient History"].strip()})
         result["idx"] = idx
-        feedback = get_feedback(
-            source=hadm_info_clean_eval[_id],
-            result=result,
-            patho=hadm_info_clean[_id]["pathology"],
-            correctness_only=(idx>=non_last_patho_count),
-        )
-
-        feedback.update(result)
-        feedback.update(
-            {
-                "ground_truth": hadm_info_clean[_id]["pathology"],
-                "correct": bool(feedback["scores"]['Gracious Diagnosis']),
-                "message": feedback.get("message", ""),
-            }
-        )
+        result["split"] = "accrual" if is_accrual else "evaluation"
+        category = patient["pathology"]
+        if args.external_cohort:
+            feedback = external_feedback(references[_id], result, category)
+        else:
+            feedback = get_feedback(references[_id], result, category, correctness_only=not is_accrual)
         result.update(feedback)
-        patho_name = hadm_info_clean[_id]["pathology"]
+        result["ground_truth"] = category
+        result["correct"] = bool(feedback["scores"]["Gracious Diagnosis"])
 
-        if idx < non_last_patho_count and args.use_exp:
-                exp_store = agent_executor.agent.construct_experience(feedback)
+        if is_accrual and args.use_exp:
+            agent_executor.agent.construct_experience(
+                {**result, "source_id": str(_id)},
+                include_auxiliary_signal=args.condition != "no-auxiliary-signal",
+            )
         if exp_store is not None and args.use_exp:
             result["experience_retrieval_records"] = exp_store.get_records()
         append_to_pickle_file(results_log_path, {_id: result})
-        done_ids.add(_id)
-
-    if exp_store:
-        exp_store.save()
 
 
 if __name__ == "__main__":
     parser = build_parser()
     args = parser.parse_args()
+    condition = configure_condition(args, parser)
 
     model_cfg = load_model_cfg(args.model, MODEL_CFG_DIR)
     args = apply_model_cfg_to_args(args, model_cfg)
@@ -464,9 +612,6 @@ if __name__ == "__main__":
 
     args.pubmed_api_key = resolve_pubmed_api_key(args.pubmed_api_key)
     if args.use_pubmed and not args.pubmed_api_key:
-        logger.warning(
-            "PubMed search is enabled but no API key was supplied. "
-            "Set NCBI_API_KEY or pass --pubmed_api_key to use authenticated requests."
-        )
+        print("PubMed search is enabled. Set NCBI_API_KEY or pass --pubmed_api_key to use authenticated requests.")
 
-    run(args)
+    run(args, condition)

@@ -8,17 +8,19 @@ from langchain.tools import BaseTool
 from pydantic import BaseModel, Field, PrivateAttr
 
 
+EMPTY_EXPERIENCE = "No relevant diagnostic experience is available."
+
+
 class ExperienceStore:
     """
     Thin wrapper around LangChain FAISS vector store to add and query experience notes.
     """
     def __init__(self, embeddings=None, persist_path: Optional[str] = None):
         # 默认使用本地句嵌入模型；可替换为任意 embeddings（OpenAIEmbeddings 等）
-        self.embeddings = embeddings or HuggingFaceEmbeddings(
-            model_name="sentence-transformers/all-MiniLM-L6-v2"
-        )
+        self.embeddings = embeddings
         self.vs: Optional[FAISS] = None
         self.persist_path = persist_path
+        self.empty_response = "This is the first case. No experience found."
         self.retrieval_records: List[Dict[str, Any]] = []
         self._next_exp_seq: int = 0
 
@@ -27,7 +29,7 @@ class ExperienceStore:
             try:
                 self.vs = FAISS.load_local(
                     self.persist_path,
-                    self.embeddings,
+                    self.get_embeddings(),
                     allow_dangerous_deserialization=True,
                 )
                 try:
@@ -36,6 +38,11 @@ class ExperienceStore:
                     self._next_exp_seq = 0
             except Exception:
                 self.vs = None
+
+    def get_embeddings(self):
+        if self.embeddings is None:
+            self.embeddings = HuggingFaceEmbeddings(model_name="sentence-transformers/all-MiniLM-L6-v2")
+        return self.embeddings
 
     # def init_exp(self, experiences: List[str]):
     #     for text in experiences:
@@ -58,13 +65,23 @@ class ExperienceStore:
 
         if not text:
             return
-        metadata["exp_seq"] = int(metadata.get("exp_seq") or self._next_exp_seq)
+        metadata["exp_seq"] = int(metadata.get("exp_seq", self._next_exp_seq))
         self._next_exp_seq = max(self._next_exp_seq, metadata["exp_seq"] + 1)
         metadatas = [metadata or {}]
         if self.vs is None:
-            self.vs = FAISS.from_texts([text], self.embeddings, metadatas=metadatas)
+            self.vs = FAISS.from_texts([text], self.get_embeddings(), metadatas=metadatas)
         else:
             self.vs.add_texts([text], metadatas=metadatas)
+
+    def replace_documents(self, documents):
+        """Build a new index from (ranking text, metadata) pairs in source order."""
+        texts, metadatas = zip(*documents)
+        self.vs = FAISS.from_texts(list(texts), self.get_embeddings(), metadatas=list(metadatas))
+
+    def documents(self):
+        if self.vs is not None:
+            for doc_id in self.vs.index_to_docstore_id.values():
+                yield self.vs.docstore.search(doc_id)
 
     def record_retrieval(self, query: str, results_metadata: List[Dict[str, Any]]):
         rec = {
@@ -99,21 +116,17 @@ class ExperienceStore:
 
         # return a NEW store (persist_path=None), do not overwrite the original index on disk
         new_store = ExperienceStore(embeddings=self.embeddings, persist_path=new_persist_path)
+        new_store.empty_response = self.empty_response
         new_store.retrieval_records = []
         new_store._next_exp_seq = 1
 
         if self.vs is None:
             return new_store
 
-        ids = list(getattr(self.vs, "index_to_docstore_id", []) or [])
         texts: List[str] = []
         metas: List[Dict[str, Any]] = []
 
-        for doc_id in ids:
-            real_id = self.vs.index_to_docstore_id.get(doc_id)
-            doc = self.vs.docstore.search(real_id)
-            if doc is None:
-                continue
+        for doc in self.documents():
             md = dict(getattr(doc, "metadata", {}) or {})
             seq = md.get("exp_seq", None)
             try:
@@ -160,7 +173,7 @@ class ExperienceSearchTool(BaseTool):
         results = self.experience_store.similarity_search(action_input, k=self.k)
         if not results:
             # 没有匹配经验时, 返回空字符串, 让上层自己决定提示
-            return "This is the first case. No experience found."
+            return self.experience_store.empty_response
 
         cases = []
         for i, (doc, _) in enumerate(results, 1):

@@ -115,10 +115,13 @@ def retrieve_lab_tests(
         result_string (str): The results of the requested laboratory tests in pretty string format to be given as an observation to the model.
     """
     result_string = ""
+    labs = action_results.get("Laboratory Tests", {})
+    if isinstance(labs, str):
+        return labs
     # Action input has already been converted to itemids and expanded during parsing.
     for test in action_input:
         # Only includes tests that are found.
-        if test in action_results["Laboratory Tests"]:
+        if test in labs:
             result_string += create_lab_test_string(
                 test,
                 lab_test_mapping_df,

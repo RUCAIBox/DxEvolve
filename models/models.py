@@ -1,4 +1,5 @@
 from typing import Any, List, Mapping, Dict, Optional, Tuple, Union
+import os
 from transformers import AutoTokenizer
 
 import torch
@@ -166,8 +167,8 @@ class CustomLLM(LLM):
         if base_models is None:
             base_models = self.model_name
         self.model = openai.OpenAI(
-            api_key="empty",
-            base_url="Your Local Host" # For example: "http://127.0.0.1:8002/v1/"
+            api_key=os.getenv("DXEVOLVE_API_KEY", "empty"),
+            base_url=os.getenv("DXEVOLVE_BASE_URL", "http://127.0.0.1:8002/v1/"),
         )
         self.use_api = True
         self.api_model_name = base_models
@@ -176,7 +177,7 @@ class CustomLLM(LLM):
         elif "qwen3-235b-a22b-instruct-2507" in base_models.lower():
             tokenizer_model_name = "Qwen/Qwen3-235B-A22B-Instruct-2507"
         elif "qwen3-30b-a3b-instruct-2507" in base_models.lower():
-            tokenizer_model_name = "../Qwen3-30B-A3B-Instruct-2507"
+            tokenizer_model_name = "Qwen/Qwen3-30B-A3B-Instruct-2507"
         elif "glm-4.7" in base_models.lower():
             tokenizer_model_name = "zai-org/GLM-4.7"
         else:
@@ -242,6 +243,7 @@ class CustomLLM(LLM):
                 messages=messages,
                 stop=stop_current,
                 reasoning_effort="low",
+                seed=self.seed,
                 **params,
             )
             choice0 = response.choices[0]
